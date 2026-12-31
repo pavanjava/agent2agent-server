@@ -10,6 +10,20 @@ This repository provides a streamlined wrapper for building Google A2A servers, 
 
     - `pip install agent2agent-server` from pypi.org
 
+# Security
+* **Authentication.** Pass `authenticate` to `A2AServer`: a function that takes the request and returns the caller's id, or `None` to reject it.
+  ```python
+  import os
+  from common_server.server import A2AServer, bearer_auth
+
+  server = A2AServer(..., authenticate=bearer_auth({os.environ["A2A_TOKEN"]: "alice"}))
+  ```
+  Without it the server only answers requests from the local machine and refuses to start on a non-loopback host.
+  Behind a reverse proxy on the same machine, requests can look local, so always set `authenticate` there.
+* **Task ownership.** `InMemoryTaskManager` lets only the caller who created a task read or continue it, and rejects messages to completed, canceled or failed tasks.
+  These checks live in `InMemoryTaskManager`; if you implement `TaskManager` yourself, use `current_caller.get()` to do the same.
+* **Invisible characters** (zero-width space, bidirectional overrides, Unicode tags and similar) are removed from requests and replies.
+
 # How to use this?
 ```python
 # --- Agent Card Definition ---
