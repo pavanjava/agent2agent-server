@@ -18,24 +18,42 @@ from common_server.types import (
     SendTaskStreamingRequest,
 )
 from pydantic import ValidationError
+import inspect
+import ipaddress
 import json
-from typing import AsyncIterable, Any
+from typing import AsyncIterable, Any, Awaitable, Callable
 from common_server.server.task_manager import TaskManager
+from common_server.server.auth import TaskError, current_caller
+from common_server.utils.sanitize import strip_invisible
 
 import logging
 
 logger = logging.getLogger(__name__)
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class A2AServer:
     def __init__(
         self,
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=5000,
         endpoint="/",
         agent_card: AgentCard = None,
         task_manager: TaskManager = None,
+        authenticate: Callable[[Request], str | None | Awaitable[str | None]] = None,
     ):
+        """`authenticate` returns the caller's id, or None to reject the request.
+        Without it, only requests from the local machine are served.
+        """
+        self.authenticate = authenticate
         self.host = host
         self.port = port
         self.endpoint = endpoint
@@ -54,6 +72,11 @@ class A2AServer:
         if self.task_manager is None:
             raise ValueError("request_handler is not defined")
 
+        if self.authenticate is None and not _is_loopback(self.host):
+            raise ValueError(
+                f"authenticate is required to listen on non-loopback host {self.host!r}"
+            )
+
         import uvicorn
 
         uvicorn.run(self.app, host=self.host, port=self.port)
@@ -62,8 +85,26 @@ class A2AServer:
         return JSONResponse(self.agent_card.model_dump(exclude_none=True))
 
     async def _process_request(self, request: Request):
+        json_rpc_request = None
         try:
-            body = await request.json()
+            caller = None
+            if self.authenticate is None:
+                # Also covers apps served directly with uvicorn, which skip start().
+                if request.client is None or not _is_loopback(request.client.host):
+                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
+            else:
+                caller = self.authenticate(request)
+                if inspect.isawaitable(caller):
+                    caller = await caller
+                if not caller:
+                    return JSONResponse(
+                        {"error": "Unauthorized"},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+            current_caller.set(caller)
+
+            body = strip_invisible(await request.json())
             json_rpc_request = A2ARequest.validate_python(body)
 
             if isinstance(json_rpc_request, GetTaskRequest):
@@ -90,6 +131,10 @@ class A2AServer:
 
             return self._create_response(result)
 
+        except TaskError as e:
+            return self._create_response(
+                JSONRPCResponse(id=json_rpc_request.id, error=e.error)
+            )
         except Exception as e:
             return self._handle_exception(e)
 
@@ -110,11 +155,14 @@ class A2AServer:
 
             async def event_generator(result) -> AsyncIterable[dict[str, str]]:
                 async for item in result:
-                    yield {"data": item.model_dump_json(exclude_none=True)}
+                    data = item.model_dump(mode="json", exclude_none=True)
+                    yield {"data": json.dumps(strip_invisible(data))}
 
             return EventSourceResponse(event_generator(result))
         elif isinstance(result, JSONRPCResponse):
-            return JSONResponse(result.model_dump(exclude_none=True))
+            return JSONResponse(
+                strip_invisible(result.model_dump(mode="json", exclude_none=True))
+            )
         else:
             logger.error(f"Unexpected result type: {type(result)}")
             raise ValueError(f"Unexpected result type: {type(result)}")

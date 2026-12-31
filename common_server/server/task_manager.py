@@ -30,7 +30,9 @@ from common_server.types import (
     JSONRPCError,
     TaskPushNotificationConfig,
     InternalError,
+    InvalidParamsError,
 )
+from common_server.server.auth import TaskError, current_caller
 from common_server.server.utils import new_not_implemented_error
 import asyncio
 import logging
@@ -78,17 +80,24 @@ class TaskManager(ABC):
 class InMemoryTaskManager(TaskManager):
     def __init__(self):
         self.tasks: dict[str, Task] = {}
+        self.task_owners: dict[str, str | None] = {}
         self.push_notification_infos: dict[str, PushNotificationConfig] = {}
         self.lock = asyncio.Lock()
         self.task_sse_subscribers: dict[str, List[asyncio.Queue]] = {}
         self.subscriber_lock = asyncio.Lock()
+
+    def _get_owned_task(self, task_id: str) -> Task | None:
+        """The task, or None if it is missing or belongs to another caller."""
+        if self.task_owners.get(task_id) != current_caller.get():
+            return None
+        return self.tasks.get(task_id)
 
     async def on_get_task(self, request: GetTaskRequest) -> GetTaskResponse:
         logger.info(f"Getting task {request.params.id}")
         task_query_params: TaskQueryParams = request.params
 
         async with self.lock:
-            task = self.tasks.get(task_query_params.id)
+            task = self._get_owned_task(task_query_params.id)
             if task is None:
                 return GetTaskResponse(id=request.id, error=TaskNotFoundError())
 
@@ -103,7 +112,7 @@ class InMemoryTaskManager(TaskManager):
         task_id_params: TaskIdParams = request.params
 
         async with self.lock:
-            task = self.tasks.get(task_id_params.id)
+            task = self._get_owned_task(task_id_params.id)
             if task is None:
                 return CancelTaskResponse(id=request.id, error=TaskNotFoundError())
 
@@ -121,7 +130,7 @@ class InMemoryTaskManager(TaskManager):
 
     async def set_push_notification_info(self, task_id: str, notification_config: PushNotificationConfig):
         async with self.lock:
-            task = self.tasks.get(task_id)
+            task = self._get_owned_task(task_id)
             if task is None:
                 raise ValueError(f"Task not found for {task_id}")
 
@@ -131,7 +140,7 @@ class InMemoryTaskManager(TaskManager):
     
     async def get_push_notification_info(self, task_id: str) -> PushNotificationConfig:
         async with self.lock:
-            task = self.tasks.get(task_id)
+            task = self._get_owned_task(task_id)
             if task is None:
                 raise ValueError(f"Task not found for {task_id}")
 
@@ -195,6 +204,17 @@ class InMemoryTaskManager(TaskManager):
                     history=[task_send_params.message],
                 )
                 self.tasks[task_send_params.id] = task
+                self.task_owners[task.id] = current_caller.get()
+            elif self._get_owned_task(task.id) is None:
+                raise TaskError(TaskNotFoundError())
+            elif task.status.state in (
+                TaskState.COMPLETED,
+                TaskState.CANCELED,
+                TaskState.FAILED,
+            ):
+                raise TaskError(
+                    InvalidParamsError(message="Task is already in a terminal state")
+                )
             else:
                 task.history.append(task_send_params.message)
 
@@ -238,6 +258,8 @@ class InMemoryTaskManager(TaskManager):
 
     async def setup_sse_consumer(self, task_id: str, is_resubscribe: bool = False):
         async with self.subscriber_lock:
+            if task_id in self.tasks and self._get_owned_task(task_id) is None:
+                raise TaskError(TaskNotFoundError())
             if task_id not in self.task_sse_subscribers:
                 if is_resubscribe:
                     raise ValueError("Task not found for resubscription")
